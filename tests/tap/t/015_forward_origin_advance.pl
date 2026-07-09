@@ -22,7 +22,7 @@
 
 use strict;
 use warnings;
-use Test::More tests => 26;
+use Test::More tests => 31;
 use lib '.';
 use SpockTest qw(create_cluster destroy_cluster system_or_bail get_test_config scalar_query psql_or_bail);
 
@@ -210,6 +210,47 @@ my $c_origin_after_reenable = scalar_query(3,
 diag("n3's origin LSN after re-enable: $c_origin_after_reenable");
 ok($c_origin_after_reenable ne $c_origin_lsn,
    'n3 forwarded origin LSN advanced after gap closed');
+
+# =============================================================================
+# SUB_ENABLE TEST: Verify no duplicates when sub_n3_n1 is enabled
+# =============================================================================
+# The forwarded origin on n3 for n1 has been advanced during cascade catchup.
+# When sub_enable('sub_n3_n1') fires, the apply worker calls
+# replorigin_session_get_progress() on the pre-created origin and receives
+# the forwarded LSN — so it starts replication from that position, skipping
+# rows n3 already received via the n2 cascade.  This is the end-to-end proof
+# that maybe_advance_forwarded_origin() prevents duplicates.
+
+psql_or_bail(3, "SELECT spock.sub_enable('sub_n3_n1')");
+pass('Enabled direct subscription sub_n3_n1 on n3');
+
+# Poll for the apply worker to reach 'replicating' state.
+my $sub_n3_n1_replicating = '';
+for my $attempt (1..30) {
+    $sub_n3_n1_replicating = scalar_query(3,
+        "SELECT 1 FROM spock.sub_show_status() WHERE subscription_name = 'sub_n3_n1' AND status = 'replicating'");
+    last if $sub_n3_n1_replicating eq '1';
+    sleep 1;
+}
+is($sub_n3_n1_replicating, '1', 'sub_n3_n1 is replicating after sub_enable');
+
+# The apply worker started from the forwarded LSN, not from 0/0.  If it had
+# started from 0/0 it would re-send the 4 rows n3 already has, producing
+# duplicates.  A count of exactly 4 proves no re-send occurred.
+system_or_bail 'sleep', '3';
+my $count_no_dup = scalar_query(3, "SELECT COUNT(*) FROM test_origin");
+is($count_no_dup, '4', 'No duplicates: existing rows not re-sent after sub_enable');
+
+# Insert a new row on n1 and verify it arrives on n3 via the direct sub.
+psql_or_bail(1, "INSERT INTO test_origin (val) VALUES ('via_direct_sub')");
+system_or_bail 'sleep', '5';
+
+my $count_after_direct = scalar_query(3, "SELECT COUNT(*) FROM test_origin");
+is($count_after_direct, '5', 'New insert flows through direct sub_n3_n1 to n3');
+
+my $direct_row = scalar_query(3,
+    "SELECT COUNT(*) FROM test_origin WHERE val = 'via_direct_sub'");
+is($direct_row, '1', 'Direct row arrived exactly once on n3');
 
 # =============================================================================
 # CLEANUP
