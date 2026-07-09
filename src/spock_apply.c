@@ -1179,11 +1179,11 @@ handle_origin(StringInfo s)
 	 *
 	 * get_node_subscriptions(remote_origin_id, origin=true) returns every
 	 * local subscription whose provider is the peer node identified by
-	 * remote_origin_id.  For the bidirectional JOIN procedure this will be
-	 * the disabled subscription created in Step 16b; for a pure cascade
-	 * topology (no planned direct subscription to that peer) it returns NIL
-	 * and we cache InvalidRepOriginId, making maybe_advance_forwarded_origin
-	 * a silent no-op.
+	 * remote_origin_id.  For a bidirectional topology this will be a
+	 * disabled subscription pre-created before catchup begins; for a pure
+	 * cascade topology (no planned direct subscription to that peer) it
+	 * returns NIL and we cache InvalidRepOriginId, making
+	 * maybe_advance_forwarded_origin a silent no-op.
 	 */
 	if (remote_origin_id != InvalidRepOriginId &&
 		remote_origin_id != (RepOriginId) MySubscription->origin->id &&
@@ -1203,8 +1203,20 @@ handle_origin(StringInfo s)
 		CommitTransactionCommand();
 		MemoryContextSwitchTo(MessageContext);
 
-		cached_forward_remote_id = remote_origin_id;
-		cached_forward_local_id  = local_id;
+		/*
+		 * Only cache when we found a live subscription.  If the lookup
+		 * returned NIL — either because no disabled subscription to this peer
+		 * exists yet, or because this is a pure-cascade topology with no
+		 * planned direct subscription — leave the cache key unset so the
+		 * next forwarded transaction from the same origin retries.  This
+		 * ensures a disabled subscription created mid-catchup is picked up
+		 * without waiting for the apply worker to restart.
+		 */
+		if (local_id != InvalidRepOriginId)
+		{
+			cached_forward_remote_id = remote_origin_id;
+			cached_forward_local_id  = local_id;
+		}
 	}
 }
 
@@ -4866,8 +4878,8 @@ apply_replay_queue_start_replay(void)
  *
  * handle_origin() already resolved the cache: cached_forward_local_id holds
  * the RepOriginId of the pre-created disabled subscription to the forwarding
- * peer (created by the bidirectional JOIN utility's Step 16b), or
- * InvalidRepOriginId if no such subscription exists (pure cascade topology).
+ * peer, or InvalidRepOriginId if no such subscription exists (pure cascade
+ * topology).
  *
  * replorigin_advance() is shmem-only (LWLock, no catalog access), so no
  * transaction is needed here.
@@ -4882,17 +4894,15 @@ maybe_advance_forwarded_origin(XLogRecPtr end_lsn, bool xact_had_exception)
 		return;
 
 	/*
-	 * If a disabled subscription to this peer was pre-created (bidirectional
-	 * JOIN Step 16b), advance its named origin.  The apply worker reads that
-	 * same named origin at startup (replorigin_session_get_progress) so it
-	 * starts replication from the correct position.
+	 * If a disabled subscription to this peer was pre-created before catchup
+	 * began, advance its named origin.  The apply worker reads that same named
+	 * origin at startup (replorigin_session_get_progress) so it starts
+	 * replication from the correct position.
 	 *
-	 * If no subscription exists (pure cascade topology), there is no named
-	 * origin to advance and nothing useful to do: the JOIN utility
-	 * deliberately omitted Step 16b for this peer, meaning no direct
-	 * subscription to it is planned.  Advancing remote_origin_id directly
-	 * would consume a shmem replication-state slot with no catalog backing
-	 * and no automatic cleanup — avoid that.
+	 * If no such subscription exists (pure cascade topology), there is no
+	 * named origin to advance and nothing useful to do.  Advancing
+	 * remote_origin_id directly would consume a shmem replication-state slot
+	 * with no catalog backing and no automatic cleanup — avoid that.
 	 */
 	if (cached_forward_local_id == InvalidRepOriginId)
 		return;
